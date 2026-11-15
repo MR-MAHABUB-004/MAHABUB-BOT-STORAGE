@@ -1,8 +1,11 @@
 const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
+const { pipeline } = require("stream/promises");
 
-// New API: GET /YouTube?url=<youtube link>&format=<quality or audio format>
+// API: GET /YouTube?url=<youtube link>&format=<quality or audio format>
+// Returns JSON: { success, title, thumbnail, format, type, streamUrl, size, expiresIn }
+// streamUrl is a temporary link (valid ~5 min) to the file cached on the API server.
 const DOWNLOAD_API = "http://187.127.141.81:7390/YouTube";
 const VIDEO_QUALITY = "480"; // 4k, 1440, 1080, 720, 480, 320, 240, 144
 const AUDIO_FORMAT = "mp3";  // mp3, m4a, webm, aac, flac, opus, ogg, wav
@@ -24,7 +27,7 @@ const baseApiUrl = async () => {
 module.exports = {
   config: {
     name: "ytb",
-    version: "2.1.0",
+    version: "2.2.0",
     aliases: ["youtube"],
     author: "dipto",
     countDown: 5,
@@ -153,129 +156,71 @@ module.exports = {
 // ---------- Helpers ----------
 
 const MAX_SIZE = 24 * 1024 * 1024; // Messenger rejects larger uploads
-const VIDEO_LADDER = ["1080", "720", "480", "320", "240", "144"];
 
-// Qualities to try, best first, starting at VIDEO_QUALITY.
-// If VIDEO_QUALITY isn't in the ladder (e.g. "360"), start at the nearest lower one.
-// "mp4" is added last as a fallback in case the API wants a container name instead of a height.
-function getVideoQualities() {
-  const want = parseInt(VIDEO_QUALITY, 10);
-  const start = VIDEO_LADDER.findIndex((q) => parseInt(q, 10) <= want);
-  return [...VIDEO_LADDER.slice(start === -1 ? VIDEO_LADDER.length - 1 : start), "mp4"];
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function isMediaResponse(res, buf) {
-  const type = String(res.headers["content-type"] || "").toLowerCase();
-  return (
-    res.status === 200 &&
-    buf.length > 10000 &&
-    !type.includes("json") &&
-    !type.includes("html") &&
-    !type.startsWith("text/")
-  );
-}
-
-function titleFromHeaders(headers) {
-  const cd = String(headers["content-disposition"] || "");
-  const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-  if (!m) return "YouTube";
-  try {
-    return decodeURIComponent(m[1]).replace(/\.[a-z0-9]{2,4}$/i, "");
-  } catch {
-    return m[1];
-  }
-}
-
-// Looks for a download link in a JSON reply, including one level of nesting
-// (e.g. { data: {...} } or { result: { url: ... } })
-const LINK_KEYS = [
-  "downloadUrl", "download_url", "downloadLink", "download_link",
-  "download", "dl", "result", "url", "link", "file", "video", "audio"
+// Every video quality the API supports, best first, with its pixel height.
+const VIDEO_LADDER = [
+  { q: "4k", h: 2160 },
+  { q: "1440", h: 1440 },
+  { q: "1080", h: 1080 },
+  { q: "720", h: 720 },
+  { q: "480", h: 480 },
+  { q: "320", h: 320 },
+  { q: "240", h: 240 },
+  { q: "144", h: 144 }
 ];
 
-function findLink(obj) {
-  if (!obj || typeof obj !== "object") return null;
-  for (const key of LINK_KEYS) {
-    const val = obj[key];
-    if (typeof val === "string" && val.trim()) return val.trim();
-  }
-  for (const key of ["data", "result", "response"]) {
-    if (obj[key] && typeof obj[key] === "object") {
-      const found = findLink(obj[key]);
-      if (found) return found;
-    }
-  }
-  return null;
+// Qualities to try, best first, starting at VIDEO_QUALITY and stepping down
+// whenever the file is too big for Messenger or a quality fails.
+function getVideoQualities() {
+  const want = VIDEO_LADDER.find((v) => v.q === String(VIDEO_QUALITY).toLowerCase())?.h
+    ?? parseInt(VIDEO_QUALITY, 10);
+  const start = VIDEO_LADDER.findIndex((v) => v.h <= want);
+  return VIDEO_LADDER.slice(start === -1 ? VIDEO_LADDER.length - 1 : start).map((v) => v.q);
 }
 
-function findTitle(obj) {
-  if (!obj || typeof obj !== "object") return null;
-  if (typeof obj.title === "string" && obj.title) return obj.title;
-  for (const key of ["data", "result", "response"]) {
-    if (obj[key] && typeof obj[key] === "object") {
-      const found = findTitle(obj[key]);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-// Polls a URL until real media bytes come back (handles "not ready" JSON/HTML pages)
-async function fetchMedia(url) {
-  for (let attempt = 1; attempt <= 20; attempt++) {
-    const res = await axios.get(url, {
-      responseType: "arraybuffer",
-      timeout: 300000,
-      maxContentLength: Infinity,
-      validateStatus: () => true
-    });
-    const buf = Buffer.from(res.data);
-    if (isMediaResponse(res, buf)) return { buf, headers: res.headers };
-    console.log(`[ytb] file not ready (attempt ${attempt}): status=${res.status} type=${res.headers["content-type"]} size=${buf.length}`);
-    await sleep(3000);
-  }
-  throw new Error("Download file was never ready");
-}
-
-// Calls the API. Handles both reply styles:
-//  - the file itself is returned, or
-//  - JSON containing a download link
+// Asks the API to convert + cache the video. Resolves { title, streamUrl, size }.
 async function getMedia(videoID, format) {
   const res = await axios.get(DOWNLOAD_API, {
     params: { url: `https://youtu.be/${videoID}`, format },
-    responseType: "arraybuffer",
-    timeout: 300000,
-    maxContentLength: Infinity,
+    timeout: 300000, // conversion can take up to a minute or more
     validateStatus: () => true
   });
-  const buf = Buffer.from(res.data);
 
-  if (isMediaResponse(res, buf)) {
-    return { title: titleFromHeaders(res.headers), buf, link: null };
-  }
-
-  let json;
-  try {
-    json = JSON.parse(buf.toString("utf8"));
-  } catch {
-    throw new Error(`Unexpected API response (status ${res.status}): ${buf.toString("utf8").slice(0, 200)}`);
+  const json = res.data;
+  if (!json || typeof json !== "object") {
+    throw new Error(`Unexpected API response (status ${res.status})`);
   }
   console.log("[ytb] API replied:", JSON.stringify(json).slice(0, 300));
 
-  if (json.success === false || json.status === false || json.error) {
-    throw new Error(
-      (typeof json.error === "string" && json.error) || json.message || "API returned an error"
-    );
+  if (!json.success) {
+    throw new Error(json.message || json.error || `API error (status ${res.status})`);
+  }
+  if (!json.streamUrl) {
+    throw new Error("API did not return a streamUrl");
   }
 
-  const raw = findLink(json);
-  if (!raw) throw new Error("No download link in API response: " + JSON.stringify(json).slice(0, 200));
+  return {
+    title: json.title || "YouTube",
+    streamUrl: json.streamUrl,
+    size: Number(json.size) || 0
+  };
+}
 
-  const link = new URL(raw, DOWNLOAD_API).href;
-  const media = await fetchMedia(link);
-  return { title: findTitle(json) || titleFromHeaders(media.headers), buf: media.buf, link };
+// Streams the cached file straight to disk (no big buffers in RAM)
+async function downloadToFile(url, filePath) {
+  const res = await axios.get(url, {
+    responseType: "stream",
+    timeout: 60000,
+    validateStatus: () => true
+  });
+  if (res.status !== 200) {
+    res.data.destroy();
+    throw new Error(
+      res.status === 410 ? "Stream link expired before download" : `Stream returned status ${res.status}`
+    );
+  }
+  await pipeline(res.data, fs.createWriteStream(filePath));
+  return fs.statSync(filePath).size;
 }
 
 async function sendMedia(api, event, videoID, action) {
@@ -298,10 +243,10 @@ async function sendMedia(api, event, videoID, action) {
         const m = await getMedia(videoID, q);
         media = m;
         usedQuality = q;
-        console.log(`[ytb] ${videoID} ${q}: ${(m.buf.length / 1048576).toFixed(1)} MB`);
-        if (m.buf.length <= MAX_SIZE) break; // small enough, stop here
+        console.log(`[ytb] ${videoID} ${q}: ${(m.size / 1048576).toFixed(1)} MB`);
+        if (!m.size || m.size <= MAX_SIZE) break; // small enough, stop here
       } catch (err) {
-        // This quality failed (unsupported format, API error...) -> try the next one
+        // This quality failed (API error, timeout...) -> try the next one
         lastError = err;
         console.log(`[ytb] ${videoID} ${q} failed: ${err.message}`);
       }
@@ -309,17 +254,28 @@ async function sendMedia(api, event, videoID, action) {
 
     if (!media) throw lastError || new Error("All formats failed");
 
-    // Still too big for Messenger -> send the link instead of failing the upload
-    if (media.buf.length > MAX_SIZE) {
+    // Still too big for Messenger -> send the temporary link instead
+    if (media.size > MAX_SIZE) {
       return api.sendMessage(
-        `⚠️ File is too large to upload (${(media.buf.length / 1048576).toFixed(1)} MB).\n• Title: ${media.title}` +
-          (media.link ? `\n🔗 ${media.link}` : ""),
+        `⚠️ File is too large to upload (${(media.size / 1048576).toFixed(1)} MB).\n` +
+          `• Title: ${media.title}\n🔗 ${media.streamUrl}\n(link expires in 5 minutes)`,
         event.threadID,
         event.messageID
       );
     }
 
-    fs.writeFileSync(filePath, media.buf);
+    const realSize = await downloadToFile(media.streamUrl, filePath);
+    if (realSize < 1000) throw new Error(`Downloaded file is too small (${realSize} bytes)`);
+
+    if (realSize > MAX_SIZE) {
+      fs.unlinkSync(filePath);
+      return api.sendMessage(
+        `⚠️ File is too large to upload (${(realSize / 1048576).toFixed(1)} MB).\n` +
+          `• Title: ${media.title}\n🔗 ${media.streamUrl}\n(link expires in 5 minutes)`,
+        event.threadID,
+        event.messageID
+      );
+    }
 
     const formatLabel = isAudio
       ? AUDIO_FORMAT
